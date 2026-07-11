@@ -15,8 +15,13 @@ interface FakeLog {
   prompts: { sessionId: string; body: Record<string, unknown> }[];
   reverted: { sessionId: string; messageID: string }[];
   aborted: string[];
+  subscribes: unknown[];
 }
 
+// Mirrors the real OpenCode event feed (observed on opencode 1.17.18): the
+// user prompt echoes back as a text part on the user message, assistant
+// messages are announced via message.updated before their parts stream in
+// cumulatively, and completion is session.status {type:"idle"}.
 function fakeOpencode(log: FakeLog): OpencodeInstance {
   let sessionCounter = 0;
   return {
@@ -41,17 +46,30 @@ function fakeOpencode(log: FakeLog): OpencodeInstance {
         },
       },
       event: {
-        async subscribe() {
+        async subscribe(req?: unknown) {
+          log.subscribes.push(req);
           const sid = `oc-session-${sessionCounter}`;
           async function* stream() {
-            const part = (extra: object) => ({
+            const part = (messageID: string, extra: object) => ({
               type: "message.part.updated",
-              properties: { part: { sessionID: sid, messageID: "msg-1", ...extra } },
+              properties: { part: { sessionID: sid, messageID, ...extra } },
             });
-            yield part({ id: "p1", type: "text", text: "Chan" });
-            yield part({ id: "p1", type: "text", text: "Changing the color" });
-            yield part({ id: "t1", type: "tool", tool: "edit", state: { status: "running" } });
-            yield { type: "session.idle", properties: { sessionID: sid } };
+            yield { type: "server.connected", properties: {} };
+            yield {
+              type: "message.updated",
+              properties: { info: { id: "msg-user", role: "user", sessionID: sid } },
+            };
+            yield part("msg-user", { id: "u1", type: "text", text: "the user prompt echo" });
+            yield { type: "session.status", properties: { sessionID: sid, status: { type: "busy" } } };
+            yield {
+              type: "message.updated",
+              properties: { info: { id: "msg-1", role: "assistant", sessionID: sid } },
+            };
+            yield part("msg-1", { id: "p1", type: "reasoning", text: "thinking…" });
+            yield part("msg-1", { id: "p1", type: "text", text: "Chan" });
+            yield part("msg-1", { id: "p1", type: "text", text: "Changing the color" });
+            yield part("msg-1", { id: "t1", type: "tool", tool: "edit", state: { status: "running" } });
+            yield { type: "session.status", properties: { sessionID: sid, status: { type: "idle" } } };
           }
           return { stream: stream() };
         },
@@ -61,16 +79,17 @@ function fakeOpencode(log: FakeLog): OpencodeInstance {
 }
 
 function newLog(): FakeLog {
-  return { created: 0, prompts: [], reverted: [], aborted: [] };
+  return { created: 0, prompts: [], reverted: [], aborted: [], subscribes: [] };
 }
 
-function boot(log: FakeLog): Promise<number> {
+function boot(log: FakeLog, options: Record<string, unknown> = {}): Promise<number> {
   const port = nextPort++;
   const server = startServer({
     port,
     verbose: false,
     backend: "sdk",
     sdkFactory: async () => fakeOpencode(log),
+    ...options,
   });
   servers.push(server);
   return new Promise((resolve, reject) => {
@@ -106,6 +125,18 @@ describe("sdk backend", () => {
     expect(events).toContainEqual({ type: "tool", name: "edit", detail: "running" });
     expect(events).toContainEqual({ type: "message", text: "Changing the color" });
     expect(events.at(-1)).toEqual({ type: "done", exitCode: 0 });
+
+    // The echoed user prompt and reasoning parts must not leak into the stream.
+    const texts = events.filter((e) => e.type === "delta" || e.type === "message");
+    expect(JSON.stringify(texts)).not.toContain("user prompt echo");
+    expect(JSON.stringify(texts)).not.toContain("thinking");
+  });
+
+  it("scopes the event subscription to the configured directory", async () => {
+    const log = newLog();
+    const port = await boot(log, { directory: "/some/project" });
+    await prompt(port, { prompt: "hi" });
+    expect(log.subscribes).toEqual([{ query: { directory: "/some/project" } }]);
   });
 
   it("forwards model, agent, and prompt text to the sdk", async () => {
@@ -147,7 +178,8 @@ describe("sdk backend", () => {
     const res = await fetch(`http://127.0.0.1:${port}/api/undo`, { method: "POST" });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ reverted: true });
-    expect(log.reverted).toEqual([{ sessionId: "oc-session-1", messageID: "msg-1" }]);
+    // Undo reverts to the *user* message so the run's file edits are discarded.
+    expect(log.reverted).toEqual([{ sessionId: "oc-session-1", messageID: "msg-user" }]);
 
     // Undo is one-shot until the next run.
     const again = await fetch(`http://127.0.0.1:${port}/api/undo`, { method: "POST" });

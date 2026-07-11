@@ -53,7 +53,7 @@ export interface OpencodeInstance {
       revert: (req: object) => Promise<unknown>;
     };
     event: {
-      subscribe: () => Promise<{ stream: AsyncIterable<unknown> }>;
+      subscribe: (req?: object) => Promise<{ stream: AsyncIterable<unknown> }>;
     };
   };
   server: { close: () => void };
@@ -63,6 +63,8 @@ interface SdkEvent {
   type?: string;
   properties?: {
     sessionID?: string;
+    status?: { type?: string };
+    info?: { id?: string; role?: string; sessionID?: string };
     part?: {
       id?: string;
       sessionID?: string;
@@ -123,8 +125,10 @@ export function createSdkBackend(opts: BackendOptions): AgentBackend {
         if (aborted) return;
         emit({ type: "start", sessionId: sid });
 
-        // Subscribe before prompting so no events are missed.
-        const events = await client.event.subscribe();
+        // Subscribe before prompting so no events are missed. The event feed
+        // is scoped by project directory — subscribing without the same
+        // `directory` query as the session yields heartbeats only.
+        const events = await client.event.subscribe(dirQuery ? { query: dirQuery } : {});
         const [providerID, ...modelRest] = (options.model ?? "").split("/");
         await client.session.promptAsync({
           path: { id: sid },
@@ -138,24 +142,52 @@ export function createSdkBackend(opts: BackendOptions): AgentBackend {
           },
         });
 
+        // The prompt we sent echoes back as a text part on the *user*
+        // message, so only stream text belonging to assistant messages
+        // (announced via message.updated before their parts arrive).
+        const assistantMessages = new Set<string>();
+        // Undo reverts *to* a message — i.e. it discards everything after it.
+        // To undo this run's file edits we revert to the user message that
+        // triggered them, captured here from the first message.updated.
+        let userMessageId: string | undefined;
         // Cumulative text per part id; deltas stream live, full parts flush
         // as "message" events for the transcript.
         const partText = new Map<string, string>();
         for await (const raw of events.stream) {
           if (aborted) break;
           const event = raw as SdkEvent;
+          // Completion: session.status {type:"idle"} on current OpenCode;
+          // the legacy session.idle event is kept for older versions.
           if (event.type === "session.idle" && event.properties?.sessionID === sid) break;
+          if (
+            event.type === "session.status" &&
+            event.properties?.sessionID === sid &&
+            event.properties?.status?.type === "idle"
+          ) {
+            break;
+          }
           if (event.type === "session.error") {
             const message = event.properties?.error?.data?.message ?? "OpenCode session error";
             emit({ type: "error", message: String(message) });
             continue;
           }
+          if (event.type === "message.updated") {
+            const info = event.properties?.info;
+            if (info?.sessionID === sid && info.id) {
+              if (info.role === "assistant") assistantMessages.add(info.id);
+              else if (info.role === "user" && !userMessageId) {
+                userMessageId = info.id;
+                lastMessage = { sessionId: sid, messageID: info.id };
+              }
+            }
+            continue;
+          }
           if (event.type !== "message.part.updated") continue;
           const part = event.properties?.part;
           if (!part || part.sessionID !== sid) continue;
-          if (part.messageID) lastMessage = { sessionId: sid, messageID: part.messageID };
 
           if (part.type === "text" && typeof part.text === "string") {
+            if (!part.messageID || !assistantMessages.has(part.messageID)) continue;
             const id = part.id ?? "text";
             const previous = partText.get(id) ?? "";
             const delta = part.text.startsWith(previous)
@@ -192,6 +224,7 @@ export function createSdkBackend(opts: BackendOptions): AgentBackend {
       const { client } = await boot();
       await client.session.revert({
         path: { id: lastMessage.sessionId },
+        ...(dirQuery ? { query: dirQuery } : {}),
         body: { messageID: lastMessage.messageID },
       });
       lastMessage = null;
