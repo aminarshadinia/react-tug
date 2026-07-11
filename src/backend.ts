@@ -158,10 +158,15 @@ export function createSdkBackend(opts: BackendOptions): AgentBackend {
           const event = raw as SdkEvent;
           // Completion: session.status {type:"idle"} on current OpenCode;
           // the legacy session.idle event is kept for older versions.
-          if (event.type === "session.idle" && event.properties?.sessionID === sid) break;
+          // Tolerate a missing sessionID on the terminal idle signal: some
+          // opencode builds omit it, and since the feed is already scoped to
+          // this session's directory, an unattributed idle still means "done"
+          // rather than hanging the request forever.
+          const evSid = event.properties?.sessionID;
+          if (event.type === "session.idle" && (!evSid || evSid === sid)) break;
           if (
             event.type === "session.status" &&
-            event.properties?.sessionID === sid &&
+            (!evSid || evSid === sid) &&
             event.properties?.status?.type === "idle"
           ) {
             break;
@@ -190,10 +195,18 @@ export function createSdkBackend(opts: BackendOptions): AgentBackend {
             if (!part.messageID || !assistantMessages.has(part.messageID)) continue;
             const id = part.id ?? "text";
             const previous = partText.get(id) ?? "";
-            const delta = part.text.startsWith(previous)
-              ? part.text.slice(previous.length)
-              : part.text;
-            partText.set(id, part.text);
+            // OpenCode sends cumulative text parts (each carries the full text
+            // so far). Guard the other case too: if a part is NOT a superset of
+            // what we've seen, treat it as an incremental chunk and append,
+            // so the final transcript is whole either way.
+            let delta: string;
+            if (part.text.startsWith(previous)) {
+              delta = part.text.slice(previous.length);
+              partText.set(id, part.text);
+            } else {
+              delta = part.text;
+              partText.set(id, previous + part.text);
+            }
             if (delta) emit({ type: "delta", text: delta });
           } else if (typeof part.type === "string" && part.type.includes("tool")) {
             const state = part.state;

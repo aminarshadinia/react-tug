@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import { writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -84,6 +85,14 @@ function cors(req: IncomingMessage, res: ServerResponse, opts: StartServerOption
   }
 }
 
+/** Length-safe constant-time string compare (avoids leaking the token by timing). */
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
 function reject(res: ServerResponse, status: number, error: string) {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ error }));
@@ -120,6 +129,10 @@ export function startServer(options: StartServerOptions = {}) {
   const aborts = new Map<string, () => void>();
   let backend: AgentBackend | null = null;
 
+  // Fallback is only safe before any run has streamed through the sdk backend:
+  // once a run has started, active runs share the backend's persistent
+  // opencode server, so closing it mid-flight would break them.
+  let sdkProven = false;
   const getBackend = (): AgentBackend => {
     backend ??=
       options.backend === "cli"
@@ -155,6 +168,7 @@ export function startServer(options: StartServerOptions = {}) {
     const emit = (event: AgentEvent) => {
       if (event.type === "start") {
         sessionId = event.sessionId;
+        if (active.kind === "sdk") sdkProven = true;
         aborts.set(sessionId, () => current.handle?.abort());
       }
       sendSse(res, event);
@@ -165,8 +179,10 @@ export function startServer(options: StartServerOptions = {}) {
     const finish = current.handle.done.catch(async (err) => {
       // "auto" mode: an sdk run that failed before starting (opencode binary
       // missing, boot timeout) falls back to the cli backend, transparently.
+      // Only when no sdk run has ever streamed — otherwise concurrent runs
+      // share the persistent opencode server that close() would tear down.
       const auto = (options.backend ?? "auto") === "auto";
-      if (active.kind === "sdk" && auto && !sessionId && !closed) {
+      if (active.kind === "sdk" && auto && !sessionId && !closed && !sdkProven) {
         if (options.verbose !== false) {
           console.log(`[react-tug] sdk backend failed (${String(err)}); falling back to cli`);
         }
@@ -216,7 +232,8 @@ export function startServer(options: StartServerOptions = {}) {
       return;
     }
     if (url.pathname.startsWith("/api/") && options.token) {
-      if (req.headers[TOKEN_HEADER] !== options.token) {
+      const provided = req.headers[TOKEN_HEADER];
+      if (typeof provided !== "string" || !timingSafeEqualStr(provided, options.token)) {
         reject(res, 401, "Unauthorized: missing or invalid token");
         return;
       }

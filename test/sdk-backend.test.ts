@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import type { Server } from "node:http";
 import { startServer } from "../src/server.js";
-import type { OpencodeInstance } from "../src/backend.js";
+import { createSdkBackend, type OpencodeInstance } from "../src/backend.js";
 import type { AgentEvent } from "../src/types.js";
 
 let nextPort = 17570;
@@ -184,5 +184,64 @@ describe("sdk backend", () => {
     // Undo is one-shot until the next run.
     const again = await fetch(`http://127.0.0.1:${port}/api/undo`, { method: "POST" });
     expect(again.status).toBe(409);
+  });
+});
+
+describe("sdk backend delta accumulation", () => {
+  // A fake that streams NON-cumulative text chunks on one part id — the case
+  // that previously made the final transcript contain only the last chunk.
+  function incrementalOpencode(): OpencodeInstance {
+    return {
+      server: { close() {} },
+      client: {
+        session: {
+          async create() {
+            return { data: { id: "oc-inc" } };
+          },
+          async promptAsync() {
+            return {};
+          },
+          async abort() {
+            return {};
+          },
+          async revert() {
+            return {};
+          },
+        },
+        event: {
+          async subscribe() {
+            const sid = "oc-inc";
+            async function* stream() {
+              const part = (extra: object) => ({
+                type: "message.part.updated",
+                properties: { part: { sessionID: sid, messageID: "m1", ...extra } },
+              });
+              yield {
+                type: "message.updated",
+                properties: { info: { id: "m1", role: "assistant", sessionID: sid } },
+              };
+              yield part({ id: "p1", type: "text", text: "Hello" });
+              yield part({ id: "p1", type: "text", text: " world" });
+              yield part({ id: "p1", type: "text", text: "!" });
+              yield { type: "session.status", properties: { sessionID: sid, status: { type: "idle" } } };
+            }
+            return { stream: stream() };
+          },
+        },
+      },
+    };
+  }
+
+  it("accumulates non-cumulative text chunks into whole deltas and transcript", async () => {
+    const backend = createSdkBackend({ sdkFactory: async () => incrementalOpencode() });
+    const events: AgentEvent[] = [];
+    const handle = backend.run("hi", {}, (e) => events.push(e));
+    await handle.done;
+
+    const deltas = events.filter((e) => e.type === "delta").map((e) => (e as any).text);
+    expect(deltas.join("")).toBe("Hello world!");
+    // The flushed transcript message must be the whole text, not just "!".
+    expect(events).toContainEqual({ type: "message", text: "Hello world!" });
+    backend.close();
   });
 });
