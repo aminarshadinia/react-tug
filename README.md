@@ -69,7 +69,7 @@ createReactTug({ adapter: clipboardAdapter(), hotkey: ["Meta", "c"] }); // hold 
 
 ## Component stack capture
 
-react-tug reads the fiber tree through the DOM node's `__reactFiber$*` expando — no devtools extension or babel plugin required. Works with function components, `memo`, and `forwardRef` on React 16.8+. Source file/line info comes from `_debugSource`, which development builds provide up to React 18; on React 19 the stack contains component names only (file resolution for 19 is on the roadmap).
+react-tug reads the fiber tree through the DOM node's `__reactFiber$*` expando — no devtools extension or babel plugin required. Component names resolve in **both development and production** builds (the fiber survives minification), including through `memo` and `forwardRef`, on React 16.8+ — verified against a real React 18 app. Source file/line info comes from `_debugSource`, which development builds provide up to React 18; on React 19, or in production, the stack contains component names only (file resolution for 19 is on the roadmap).
 
 ## Using the OpenCode client directly
 
