@@ -12,6 +12,12 @@
     "ai",
     "vite-plugin"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aminarshadinia/react-tug.git"
+  },
+  "homepage": "https://github.com/aminarshadinia/react-tug#readme",
+  "bugs": "https://github.com/aminarshadinia/react-tug/issues",
   "author": "Amin <amin@tawk.to>",
   "license": "MIT",
   "type": "module",
