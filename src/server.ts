@@ -1,6 +1,4 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,16 +9,23 @@ import {
   type AgentEvent,
   type PromptRequest,
 } from "./types.js";
+import {
+  createCliBackend,
+  createSdkBackend,
+  type AgentBackend,
+  type BackendOptions,
+} from "./backend.js";
 
-export interface StartServerOptions {
+export interface StartServerOptions extends BackendOptions {
   port?: number;
   host?: string;
-  /** Path to the opencode binary. Defaults to "opencode" on PATH. */
-  opencodeBin?: string;
-  /** Default working directory for spawned OpenCode processes. */
-  directory?: string;
-  /** Extra CLI args appended to every `opencode run` invocation. */
-  extraArgs?: string[];
+  /**
+   * How OpenCode runs are executed. "sdk" boots a persistent `opencode serve`
+   * (structured events, session continuity, undo); "cli" spawns
+   * `opencode run` per prompt. "auto" (default) tries the sdk and falls back
+   * to the cli on failure.
+   */
+  backend?: "auto" | "sdk" | "cli";
   /**
    * Browser origins allowed to call the API. Any localhost/127.0.0.1 origin
    * is allowed by default. Requests without an Origin header (curl, local
@@ -37,13 +42,6 @@ export interface StartServerOptions {
   /** Log to stdout. Default true. */
   verbose?: boolean;
 }
-
-interface Session {
-  id: string;
-  child: ChildProcess;
-}
-
-const sessions = new Map<string, Session>();
 
 const LOCALHOST_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
 const LOCALHOST_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
@@ -98,146 +96,6 @@ async function readBody(req: IncomingMessage): Promise<string> {
 }
 
 /**
- * Translate a single OpenCode JSON event line into our AgentEvent shape.
- * OpenCode's JSON output format can evolve; unknown shapes pass through as "raw".
- */
-function mapOpenCodeEvent(line: string): AgentEvent | null {
-  const trimmed = line.trim();
-  if (!trimmed) return null;
-  try {
-    const data = JSON.parse(trimmed);
-    // Common shapes: { type: "text", text }, { type: "tool", name }, message parts, etc.
-    if (typeof data?.text === "string") {
-      return { type: "message", text: data.text };
-    }
-    if (typeof data?.type === "string" && data.type.includes("tool")) {
-      return {
-        type: "tool",
-        name: String(data.name ?? data.tool ?? "tool"),
-        detail: data.title ?? data.description,
-      };
-    }
-    return { type: "raw", data };
-  } catch {
-    // Not JSON — plain text output.
-    return { type: "message", text: trimmed };
-  }
-}
-
-function handlePrompt(req: IncomingMessage, res: ServerResponse, opts: StartServerOptions) {
-  readBody(req)
-    .then((raw) => {
-      let body: PromptRequest;
-      try {
-        body = JSON.parse(raw);
-      } catch {
-        reject(res, 400, "Invalid JSON body");
-        return;
-      }
-      if (!body?.prompt || typeof body.prompt !== "string") {
-        reject(res, 400, "Missing 'prompt' string");
-        return;
-      }
-
-      const sessionId = body.options?.sessionId ?? randomUUID();
-      const bin = opts.opencodeBin ?? "opencode";
-      const args = ["run", body.prompt, "--print-logs"];
-      if (body.options?.model) args.push("--model", body.options.model);
-      if (body.options?.agent) args.push("--agent", body.options.agent);
-      if (body.options?.sessionId) args.push("--session", body.options.sessionId);
-      if (opts.extraArgs?.length) args.push(...opts.extraArgs);
-
-      const cwd = body.options?.directory ?? opts.directory ?? process.cwd();
-
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      });
-
-      let child: ChildProcess;
-      try {
-        child = spawn(bin, args, { cwd, env: process.env });
-      } catch (err) {
-        sendSse(res, { type: "error", message: `Failed to spawn opencode: ${String(err)}` });
-        res.end();
-        return;
-      }
-
-      sessions.set(sessionId, { id: sessionId, child });
-      sendSse(res, { type: "start", sessionId });
-      if (opts.verbose !== false) {
-        console.log(`[react-tug] session ${sessionId} → ${bin} ${args.join(" ")}`);
-      }
-
-      let stdoutBuffer = "";
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdoutBuffer += chunk.toString("utf8");
-        const lines = stdoutBuffer.split("\n");
-        stdoutBuffer = lines.pop() ?? "";
-        for (const line of lines) {
-          const event = mapOpenCodeEvent(line);
-          if (event) sendSse(res, event);
-        }
-      });
-
-      child.stderr?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString("utf8").trim();
-        if (text) sendSse(res, { type: "error", message: text });
-      });
-
-      child.on("error", (err) => {
-        const hint =
-          (err as NodeJS.ErrnoException).code === "ENOENT"
-            ? " — is OpenCode installed? (npm i -g opencode-ai@latest)"
-            : "";
-        sendSse(res, { type: "error", message: `${err.message}${hint}` });
-        sessions.delete(sessionId);
-        res.end();
-      });
-
-      child.on("close", (code) => {
-        if (stdoutBuffer.trim()) {
-          const event = mapOpenCodeEvent(stdoutBuffer);
-          if (event) sendSse(res, event);
-        }
-        sendSse(res, { type: "done", exitCode: code ?? 0 });
-        sessions.delete(sessionId);
-        res.end();
-      });
-
-      // If the browser disconnects, kill the CLI process.
-      req.on("close", () => {
-        if (!child.killed) child.kill("SIGTERM");
-        sessions.delete(sessionId);
-      });
-    })
-    .catch((err) => {
-      reject(res, 500, String(err));
-    });
-}
-
-function handleAbort(req: IncomingMessage, res: ServerResponse) {
-  readBody(req).then((raw) => {
-    let sessionId: string | undefined;
-    try {
-      sessionId = JSON.parse(raw)?.sessionId;
-    } catch {
-      /* fall through */
-    }
-    const session = sessionId ? sessions.get(sessionId) : undefined;
-    if (session) {
-      session.child.kill("SIGTERM");
-      sessions.delete(session.id);
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ aborted: true }));
-    } else {
-      reject(res, 404, "Session not found");
-    }
-  });
-}
-
-/**
  * Start the local bridge server.
  *
  * Prefer the Vite plugin (`react-tug/vite`), which calls this for you in
@@ -251,6 +109,88 @@ function handleAbort(req: IncomingMessage, res: ServerResponse) {
 export function startServer(options: StartServerOptions = {}) {
   const port = options.port ?? (Number(process.env.REACT_TUG_PORT) || DEFAULT_PORT);
   const host = options.host ?? DEFAULT_HOST;
+  const backendOptions: BackendOptions = {
+    ...options,
+    sdkPort: options.sdkPort ?? port + 1000,
+  };
+
+  // Active runs by session id, so /api/abort (or a dropped connection) can
+  // stop them. Backend is created lazily on the first prompt; the sdk
+  // backend itself boots `opencode serve` lazily on its first run.
+  const aborts = new Map<string, () => void>();
+  let backend: AgentBackend | null = null;
+
+  const getBackend = (): AgentBackend => {
+    backend ??=
+      options.backend === "cli"
+        ? createCliBackend(backendOptions)
+        : createSdkBackend(backendOptions);
+    return backend;
+  };
+
+  const runPrompt = async (req: IncomingMessage, res: ServerResponse) => {
+    const raw = await readBody(req);
+    let body: PromptRequest;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      reject(res, 400, "Invalid JSON body");
+      return;
+    }
+    if (!body?.prompt || typeof body.prompt !== "string") {
+      reject(res, 400, "Missing 'prompt' string");
+      return;
+    }
+
+    let active = getBackend();
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+
+    let sessionId: string | undefined;
+    let closed = false;
+    const current = { handle: null as ReturnType<AgentBackend["run"]> | null };
+    const emit = (event: AgentEvent) => {
+      if (event.type === "start") {
+        sessionId = event.sessionId;
+        aborts.set(sessionId, () => current.handle?.abort());
+      }
+      sendSse(res, event);
+    };
+
+    current.handle = active.run(body.prompt, body.options ?? {}, emit);
+
+    const finish = current.handle.done.catch(async (err) => {
+      // "auto" mode: an sdk run that failed before starting (opencode binary
+      // missing, boot timeout) falls back to the cli backend, transparently.
+      const auto = (options.backend ?? "auto") === "auto";
+      if (active.kind === "sdk" && auto && !sessionId && !closed) {
+        if (options.verbose !== false) {
+          console.log(`[react-tug] sdk backend failed (${String(err)}); falling back to cli`);
+        }
+        active.close();
+        backend = createCliBackend(backendOptions);
+        active = backend;
+        current.handle = active.run(body.prompt, body.options ?? {}, emit);
+        return current.handle.done;
+      }
+      sendSse(res, { type: "error", message: String(err) });
+      sendSse(res, { type: "done", exitCode: 1 });
+    });
+
+    finish.finally(() => {
+      if (sessionId) aborts.delete(sessionId);
+      res.end();
+    });
+
+    req.on("close", () => {
+      closed = true;
+      current.handle?.abort();
+      if (sessionId) aborts.delete(sessionId);
+    });
+  };
 
   const server = createServer((req, res) => {
     // Security gates run before any routing. See originAllowed/hostAllowed.
@@ -282,11 +222,41 @@ export function startServer(options: StartServerOptions = {}) {
       }
     }
     if (req.method === "POST" && url.pathname === "/api/prompt") {
-      handlePrompt(req, res, options);
+      runPrompt(req, res).catch((err) => reject(res, 500, String(err)));
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/abort") {
-      handleAbort(req, res);
+      readBody(req).then((raw) => {
+        let sessionId: string | undefined;
+        try {
+          sessionId = JSON.parse(raw)?.sessionId;
+        } catch {
+          /* fall through */
+        }
+        const abort = sessionId ? aborts.get(sessionId) : undefined;
+        if (abort) {
+          abort();
+          aborts.delete(sessionId!);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ aborted: true }));
+        } else {
+          reject(res, 404, "Session not found");
+        }
+      });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/undo") {
+      getBackend()
+        .undo()
+        .then((reverted) => {
+          if (reverted) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ reverted: true }));
+          } else {
+            reject(res, 409, "Nothing to undo (undo requires the sdk backend)");
+          }
+        })
+        .catch((err) => reject(res, 500, String(err)));
       return;
     }
     reject(res, 404, "Not found");
@@ -314,6 +284,7 @@ export function startServer(options: StartServerOptions = {}) {
   });
 
   server.on("close", () => {
+    backend?.close();
     try {
       rmSync(pidFilePath(port), { force: true });
     } catch {

@@ -15,6 +15,7 @@ function boot(options: Partial<StartServerOptions> = {}): Promise<number> {
   const port = nextPort++;
   const server = startServer({
     port,
+    backend: "cli",
     opencodeBin: FAKE_BIN,
     verbose: false,
     ...options,

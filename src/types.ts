@@ -23,6 +23,8 @@ export interface PromptRequest {
 /** Server-Sent Events emitted back to the browser. */
 export type AgentEvent =
   | { type: "start"; sessionId: string }
+  /** Live streaming fragment (sdk backend). The full text follows as "message". */
+  | { type: "delta"; text: string }
   | { type: "message"; text: string }
   | { type: "tool"; name: string; detail?: string }
   | { type: "raw"; data: unknown }

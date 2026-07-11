@@ -99,15 +99,27 @@ if (process.env.NODE_ENV === "development") startServer();
 
 Or detached from a script: `npx react-tug && vite` / `npx react-tug --stop`.
 
+## How runs execute
+
+By default the bridge boots a persistent `opencode serve` on first use via the official [`@opencode-ai/sdk`](https://www.npmjs.com/package/@opencode-ai/sdk) and drives it with structured API calls. That gives you:
+
+- **No cold start per prompt** — one OpenCode server handles every run.
+- **Session continuity** — grabs from the same picker continue one conversation, so "now make it blue instead" works.
+- **Live streaming** — `delta` events as the agent writes, typed `tool` events as it edits.
+- **Undo** — `POST /api/undo` (or `provider.undo()`) reverts the last change via `session.revert`.
+
+If the sdk can't boot (binary missing, port conflict), the bridge transparently falls back to spawning `opencode run` per prompt. Pin a mode with `backend: "sdk" | "cli"`.
+
 ### Server API
 
 | Endpoint | Method | Description |
 |---|---|---|
 | `/health` | GET | Liveness check → `{ ok: true, name: "react-tug" }` |
 | `/api/prompt` | POST | `{ prompt, options }` → SSE stream of agent events |
-| `/api/abort` | POST | `{ sessionId }` → kills the running OpenCode process |
+| `/api/abort` | POST | `{ sessionId }` → aborts the running session |
+| `/api/undo` | POST | reverts the last change (sdk backend; 409 when nothing to undo) |
 
-SSE events: `start`, `message`, `tool`, `raw`, `error`, `done`.
+SSE events: `start`, `delta`, `message`, `tool`, `raw`, `error`, `done`.
 
 ### Options
 
@@ -115,9 +127,11 @@ SSE events: `start`, `message`, `tool`, `raw`, `error`, `done`.
 |---|---|---|
 | `port` | `6568` (or `REACT_TUG_PORT`) | vue-tug uses 6567, so both can run at once |
 | `host` | `127.0.0.1` | |
-| `opencodeBin` | `opencode` on PATH | |
+| `backend` | `"auto"` | `"sdk"` (persistent server) or `"cli"` (spawn per prompt) |
+| `sdkPort` | bridge port + 1000 | port for the persistent `opencode serve` |
+| `opencodeBin` | `opencode` on PATH | cli backend only |
 | `directory` | server cwd | working dir for OpenCode runs |
-| `extraArgs` | `[]` | appended to every `opencode run` |
+| `extraArgs` | `[]` | appended to every `opencode run` (cli backend) |
 | `allowedOrigins` | localhost origins | strings or RegExps |
 | `token` | off | shared secret, see below |
 

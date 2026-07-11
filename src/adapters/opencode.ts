@@ -9,14 +9,22 @@ import {
 export interface OpenCodeAdapterOptions extends OpenCodeAgentProviderOptions {}
 
 /**
- * Sends the grabbed element + instruction to the OpenCode CLI through the
- * local bridge server (started by the react-tug Vite plugin or startServer()).
+ * Sends the grabbed element + instruction to OpenCode through the local
+ * bridge server (started by the react-tug Vite plugin or startServer()).
  * The send() promise resolves when the OpenCode run finishes.
+ *
+ * Grabs from the same adapter instance share one session key, so with the
+ * sdk backend follow-up instructions continue the same OpenCode
+ * conversation ("now make it blue instead").
  */
 export function opencodeAdapter(options: OpenCodeAdapterOptions = {}): TugAdapter & {
   provider: OpenCodeAgentProvider;
 } {
-  const provider = createOpenCodeAgentProvider(options);
+  const sessionKey = `tug-${Math.random().toString(36).slice(2)}`;
+  const provider = createOpenCodeAgentProvider({
+    ...options,
+    getOptions: () => ({ sessionId: sessionKey, ...options.getOptions?.() }),
+  });
   return {
     name: "opencode",
     wantsInstruction: true,

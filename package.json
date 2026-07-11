@@ -60,6 +60,7 @@
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run typecheck && npm run test && npm run build"
   },
+  "dependencies": { "@opencode-ai/sdk": "^1.17.18" },
   "engines": {
     "node": ">=18"
   },

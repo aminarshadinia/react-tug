@@ -35,6 +35,11 @@ export interface OpenCodeAgentProvider {
    * to OpenCode and stream the response.
    */
   sendPrompt: (prompt: string) => SendPromptHandle;
+  /**
+   * Revert the last change OpenCode made (sdk backend only).
+   * Resolves false when there is nothing to undo.
+   */
+  undo: () => Promise<boolean>;
 }
 
 /**
@@ -72,6 +77,14 @@ export function createOpenCodeAgentProvider(
       } catch {
         return false;
       }
+    },
+
+    async undo() {
+      const res = await fetch(`${serverUrl}/api/undo`, {
+        method: "POST",
+        headers: headers(),
+      });
+      return res.ok;
     },
 
     sendPrompt(prompt: string): SendPromptHandle {
